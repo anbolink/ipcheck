@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"time"
@@ -21,19 +22,22 @@ const (
 	DefaultTimeout = 10 * time.Second
 
 	// Version is the current package and CLI semantic version.
-	Version = "0.1.1"
+	Version = "0.2.0"
 
 	defaultUserAgent = "anbolink-ipcheck/" + Version
 	maxResponseBytes = 1 << 20 // 1 MiB safety limit
 )
 
-// Client performs IP lookup and proxy exit checks against the configured
-// intelligence endpoint.
+// Client performs IP lookup, proxy probing, rDNS enrichment, AI reachability
+// checks, batch screening, and local proxy port scanning.
 type Client struct {
 	endpoint   string
 	userAgent  string
 	timeout    time.Duration
+	enableRDNS bool
 	httpClient *http.Client
+	rdnsFunc   func(ctx context.Context, ip string) ([]string, bool)
+	aiServices map[string]AIService
 }
 
 // Option customizes a Client created by NewClient.
@@ -75,12 +79,21 @@ func WithUserAgent(ua string) Option {
 	}
 }
 
+// WithRDNS enables or disables reverse-DNS (PTR) enrichment for public IPs.
+func WithRDNS(enabled bool) Option {
+	return func(c *Client) {
+		c.enableRDNS = enabled
+	}
+}
+
 // NewClient creates a new IP check Client configured with optional overrides.
 func NewClient(opts ...Option) *Client {
 	c := &Client{
-		endpoint:  DefaultEndpoint,
-		userAgent: defaultUserAgent,
-		timeout:   DefaultTimeout,
+		endpoint:   DefaultEndpoint,
+		userAgent:  defaultUserAgent,
+		timeout:    DefaultTimeout,
+		enableRDNS: true,
+		rdnsFunc:   LookupRDNS,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -114,7 +127,8 @@ func (c *Client) CheckSelf(ctx context.Context) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.fetchReport(ctx, c.httpClient, targetURL)
+	rep, _, err := c.fetchReport(ctx, c.httpClient, targetURL)
+	return rep, err
 }
 
 // CheckIP queries metadata for a specific IPv4 or IPv6 address.
@@ -127,12 +141,13 @@ func (c *Client) CheckIP(ctx context.Context, ip string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.fetchReport(ctx, c.httpClient, targetURL)
+	rep, _, err := c.fetchReport(ctx, c.httpClient, targetURL)
+	return rep, err
 }
 
 // CheckProxy verifies connectivity through an HTTP, HTTPS, SOCKS5, or SOCKS5H
 // proxy (or host:port:user:pass shorthand) and returns the redacted proxy URL,
-// request latency in milliseconds, and observed exit IP Report.
+// phase timings, and observed exit IP Report.
 func (c *Client) CheckProxy(ctx context.Context, proxySpec string) (*ProxyResult, error) {
 	proxyURL, err := parseProxyURL(proxySpec)
 	if err != nil {
@@ -151,15 +166,15 @@ func (c *Client) CheckProxy(ctx context.Context, proxySpec string) (*ProxyResult
 		Timeout:   c.timeout,
 	}
 
-	start := time.Now()
-	report, err := c.fetchReport(ctx, hc, targetURL)
+	report, timings, err := c.fetchReport(ctx, hc, targetURL)
 	if err != nil {
 		return nil, err
 	}
 	return &ProxyResult{
 		Proxy:     RedactProxyURL(proxySpec),
 		Protocol:  proxyURL.Scheme,
-		LatencyMs: time.Since(start).Milliseconds(),
+		LatencyMs: timings.TotalMs,
+		Timings:   timings,
 		Report:    report,
 	}, nil
 }
@@ -178,37 +193,54 @@ func (c *Client) buildURL(ip string) (string, error) {
 	return u.String(), nil
 }
 
-func (c *Client) fetchReport(ctx context.Context, hc *http.Client, targetURL string) (*Report, error) {
+func (c *Client) fetchReport(ctx context.Context, hc *http.Client, targetURL string) (*Report, Timings, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	tr := newTraceRecorder()
+	reqCtx := withTraceRecorder(httptrace.WithClientTrace(ctx, tr.clientTrace()), tr)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, tr.snapshot(), fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, tr.snapshot(), fmt.Errorf("request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, tr.snapshot(), fmt.Errorf("read response: %w", err)
 	}
+	timings := tr.snapshot()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, timings, fmt.Errorf("unexpected HTTP status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var report Report
 	if err := json.Unmarshal(body, &report); err != nil {
-		return nil, fmt.Errorf("decode JSON response: %w", err)
+		return nil, timings, fmt.Errorf("decode JSON response: %w", err)
 	}
 	if report.IP == "" {
-		return nil, errors.New("response payload did not include an ip field")
+		return nil, timings, errors.New("response payload did not include an ip field")
 	}
-	return &report, nil
+
+	c.enrichReport(ctx, &report)
+	return &report, timings, nil
+}
+
+func (c *Client) enrichReport(ctx context.Context, report *Report) {
+	addrInfo := ClassifyAddr(report.IP)
+	report.AddrScope = addrInfo.Scope
+	if c.enableRDNS && c.rdnsFunc != nil && addrInfo.Valid && !addrInfo.IsBogon {
+		names, hosting := c.rdnsFunc(ctx, report.IP)
+		report.RDNS = names
+		report.RDNSHosting = hosting
+	}
+	report.Grade = report.ComputeGrade()
 }

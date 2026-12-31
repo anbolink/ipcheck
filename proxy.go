@@ -2,14 +2,19 @@ package ipcheck
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -23,10 +28,119 @@ const (
 	socksAtypDomain    = 0x03
 	socksAtypIPv6      = 0x04
 	defaultSOCKS5Port  = "1080"
-	defaultHTTPPort    = "80"
-	defaultHTTPSPort   = "443"
 	maxSOCKS5FieldSize = 255
 )
+
+type traceRecorder struct {
+	mu               sync.Mutex
+	start            time.Time
+	dnsStart         time.Time
+	tcpStart         time.Time
+	tlsStart         time.Time
+	dnsLookupMs      int64
+	tcpConnectMs     int64
+	proxyHandshakeMs int64
+	tlsHandshakeMs   int64
+	ttfbMs           int64
+}
+
+func newTraceRecorder() *traceRecorder {
+	return &traceRecorder{start: time.Now()}
+}
+
+func (tr *traceRecorder) clientTrace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) {
+			tr.mu.Lock()
+			tr.dnsStart = time.Now()
+			tr.mu.Unlock()
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			tr.mu.Lock()
+			if !tr.dnsStart.IsZero() {
+				tr.dnsLookupMs = time.Since(tr.dnsStart).Milliseconds()
+			}
+			tr.mu.Unlock()
+		},
+		ConnectStart: func(_, _ string) {
+			tr.mu.Lock()
+			tr.tcpStart = time.Now()
+			tr.mu.Unlock()
+		},
+		ConnectDone: func(_, _ string, _ error) {
+			tr.mu.Lock()
+			if !tr.tcpStart.IsZero() && tr.tcpConnectMs == 0 {
+				tr.tcpConnectMs = time.Since(tr.tcpStart).Milliseconds()
+			}
+			tr.mu.Unlock()
+		},
+		TLSHandshakeStart: func() {
+			tr.mu.Lock()
+			tr.tlsStart = time.Now()
+			tr.mu.Unlock()
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
+			tr.mu.Lock()
+			if !tr.tlsStart.IsZero() {
+				tr.tlsHandshakeMs = time.Since(tr.tlsStart).Milliseconds()
+			}
+			tr.mu.Unlock()
+		},
+		GotFirstResponseByte: func() {
+			tr.mu.Lock()
+			tr.ttfbMs = time.Since(tr.start).Milliseconds()
+			tr.mu.Unlock()
+		},
+	}
+}
+
+func (tr *traceRecorder) recordSOCKS5(tcpMs, handshakeMs int64) {
+	tr.mu.Lock()
+	tr.tcpConnectMs = tcpMs
+	tr.proxyHandshakeMs = handshakeMs
+	tr.mu.Unlock()
+}
+
+func (tr *traceRecorder) snapshot() Timings {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	total := time.Since(tr.start).Milliseconds()
+	return Timings{
+		DNSLookupMs:      tr.dnsLookupMs,
+		TCPConnectMs:     tr.tcpConnectMs,
+		ProxyHandshakeMs: tr.proxyHandshakeMs,
+		TLSHandshakeMs:   tr.tlsHandshakeMs,
+		TTFBMs:           tr.ttfbMs,
+		TotalMs:          total,
+	}
+}
+
+type traceContextKey struct{}
+
+func withTraceRecorder(ctx context.Context, tr *traceRecorder) context.Context {
+	return context.WithValue(ctx, traceContextKey{}, tr)
+}
+
+func traceRecorderFromContext(ctx context.Context) *traceRecorder {
+	if ctx == nil {
+		return nil
+	}
+	tr, _ := ctx.Value(traceContextKey{}).(*traceRecorder)
+	return tr
+}
+
+// DetectEnvProxy inspects standard proxy environment variables (ALL_PROXY,
+// HTTPS_PROXY, HTTP_PROXY, and lowercase equivalents) and returns the first
+// non-empty variable name and value.
+func DetectEnvProxy() (envName, proxyVal string) {
+	names := []string{"ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"}
+	for _, name := range names {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return name, v
+		}
+	}
+	return "", ""
+}
 
 // parseProxyURL parses standard proxy URLs (http://, https://, socks5://,
 // socks5h://) and shorthand host:port or host:port:user:pass forms.
@@ -60,7 +174,6 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// parseShorthandProxy converts host:port:user:pass into a socks5:// URL.
 func parseShorthandProxy(raw string) (string, bool) {
 	parts := strings.SplitN(raw, ":", 4)
 	if len(parts) != 4 || parts[0] == "" || parts[1] == "" {
@@ -120,11 +233,13 @@ func dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, targetAddr stri
 		proxyAddr = net.JoinHostPort(proxyAddr, defaultSOCKS5Port)
 	}
 
+	tcpStart := time.Now()
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, fmt.Errorf("connect to socks5 proxy %s: %w", proxyAddr, err)
 	}
+	tcpMs := time.Since(tcpStart).Milliseconds()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -132,6 +247,7 @@ func dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, targetAddr stri
 	stopCancel := watchContext(ctx, conn)
 	defer stopCancel()
 
+	hsStart := time.Now()
 	if err := socks5Handshake(conn, proxyURL.User); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -139,6 +255,9 @@ func dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, targetAddr stri
 	if err := socks5Connect(conn, targetAddr); err != nil {
 		_ = conn.Close()
 		return nil, err
+	}
+	if tr := traceRecorderFromContext(ctx); tr != nil {
+		tr.recordSOCKS5(tcpMs, time.Since(hsStart).Milliseconds())
 	}
 	return conn, nil
 }

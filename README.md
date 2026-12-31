@@ -1,11 +1,12 @@
 # ipcheck
 
-**Zero-dependency Go library and CLI for inspecting exit IP metadata, ASN / ISP classification, purity scores, and HTTP/HTTPS/SOCKS5 proxy connectivity.**
+**High-concurrency, zero-dependency Go library and single-binary CLI for proxy pool screening, exit IP / ASN inspection, phase timings, rDNS checks, and AI platform reachability.**
 
 <p>
   <a href="https://pkg.go.dev/github.com/anbolink/ipcheck"><img src="https://pkg.go.dev/badge/github.com/anbolink/ipcheck.svg" alt="Go Reference" /></a>
   <a href="https://goreportcard.com/report/github.com/anbolink/ipcheck"><img src="https://goreportcard.com/badge/github.com/anbolink/ipcheck" alt="Go Report Card" /></a>
   <a href="https://github.com/anbolink/ipcheck/actions/workflows/ci.yml"><img src="https://github.com/anbolink/ipcheck/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/anbolink/ipcheck/releases"><img src="https://img.shields.io/github/v/release/anbolink/ipcheck?style=flat-square&color=0581FA" alt="GitHub Release" /></a>
   <img src="https://img.shields.io/badge/go-%3E%3D1.21-00ADD8?style=flat-square" alt="Go >= 1.21" />
   <img src="https://img.shields.io/badge/dependencies-0-0581FA?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/license-MIT-0581FA?style=flat-square" alt="MIT License" />
@@ -15,60 +16,92 @@
 
 ---
 
-## Features
+## Why `ipcheck`?
 
-- **Zero external dependencies** — Built strictly on the Go standard library (`go 1.21+`).
-- **IP & ASN intelligence** — Queries exit IP, ASN, ISP, location, timezone, security flags (`isDatacenter`, `isVpn`, `isProxy`, `isTor`, `isResidentialProxy`, `isAbuser`), and purity/risk scoring (`schemaRev: 3`).
-- **Built-in SOCKS5 & HTTP proxy probing** — Pure-stdlib RFC 1928 / RFC 1929 SOCKS5 CONNECT dialer (no-auth and username/password) plus `http://` / `https://` proxy support with full `context.Context` cancellation.
-- **Credential redaction** — Proxy passwords are always masked as `***` via `RedactProxyURL` before being returned or printed.
-- **Clean Go SDK + CLI** — Import directly as a library or install the standalone `ipcheck` binary.
+| Capability | `ipcheck` (Go) | `curl` + `jq` | `ipinfo` CLI | Ad-hoc Python Script |
+|---|:---:|:---:|:---:|:---:|
+| Zero runtime deps / single static binary | **Yes** | Partial | Yes | No |
+| Concurrent proxy pool screening (`-f - -c 50`) | **Yes + P50/P95** | Manual | No | Extra code |
+| Phase timings (`TCP / Proxy / TLS / TTFB`) | **Yes** | Manual format | No | Limited |
+| Local `rDNS (PTR)` hosting spoof detection | **Yes** | Extra `dig` | No | Extra code |
+| Offline RFC / Bogon classification (`-bogon`) | **Yes** | No | No | `ipaddress` |
+| Live AI reachability probes (`-ai`, 12 services) | **Yes** | No | No | Extra code |
+| Local proxy port scanner & leak check (`-scan`) | **Yes** | No | No | Extra code |
+| CI quality gate exit code (`exit 3`) | **Yes** | Custom | No | Custom |
+| Built-in password redaction (`***`) | **Yes** | No | N/A | Manual |
 
-## Installation
+Looking for a Node.js CLI with an MCP Server for Claude / Cursor? See sister project [`anbolink/proxy-check-cli`](https://github.com/anbolink/proxy-check-cli).
 
-### CLI binary
+---
+
+## Install
+
+### Pre-built single binary (no Go required)
+
+Download the archive for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, or `windows/arm64` from [GitHub Releases](https://github.com/anbolink/ipcheck/releases) (verified with `SHA256SUMS.txt`).
+
+### Via `go install`
 
 ```bash
 go install github.com/anbolink/ipcheck/cmd/ipcheck@latest
 ```
 
-### Go module (SDK)
+### As a Go SDK
 
 ```bash
 go get github.com/anbolink/ipcheck@latest
 ```
 
-## CLI Usage
+---
+
+## CLI Examples
+
+### 1. Screen a proxy pool concurrently from `stdin` or file
 
 ```bash
-# Inspect your current exit IP
-ipcheck
-
-# Inspect a specific IPv4 or IPv6 address (RFC 5737 example IP)
-ipcheck 203.0.113.42
-ipcheck -ip 198.51.100.18 -json
-
-# Probe an HTTP or SOCKS5 proxy (supports URL or host:port:user:pass shorthand)
-ipcheck -proxy socks5://alice:secret@192.0.2.10:1080
-ipcheck -proxy 192.0.2.10:1080:alice:secret
-ipcheck -proxy http://alice:secret@192.0.2.10:8080 -json
-
-# Custom timeout or endpoint
-ipcheck -timeout 5s -endpoint https://www.anbolink.com/ip
+cat proxies.txt | ipcheck -f - -c 50 -only-alive -only-residential -sort
+ipcheck -f proxies.txt -c 30 -format jsonl > clean.jsonl
+ipcheck -f proxies.txt -c 30 -format csv > report.csv
 ```
 
-Example output (using RFC 5737 documentation IP `203.0.113.42`):
+Example output (RFC 5737 documentation IPs):
 
 ```text
-Proxy:     socks5://alice:***@192.0.2.10:1080 (socks5)
-Latency:   142 ms
-IP:        203.0.113.42
-ASN / ISP: AS64512 Example Residential Broadband
-Location:  Test City, EX
-Category:  residential (native: native)
-Purity:    98% (clean)
-Risks:     none
-Checked:   https://www.anbolink.com/tools/ip-lookup
+TARGET                               OK    EXIT IP          CATEGORY     GRADE PURITY  LATENCY
+socks5://alice:***@192.0.2.10:1080   OK    203.0.113.42     residential  [S]   98%     142 ms
+http://bob:***@192.0.2.11:8080       OK    203.0.113.43     isp          [A]   91%     188 ms
+
+Summary: alive 2/3 | residential 2 | datacenter 0 | P50 142 ms | P95 188 ms | elapsed 210 ms
 ```
+
+### 2. Inspect a proxy with phase timings, rDNS, and live AI probes
+
+```bash
+ipcheck -proxy socks5://alice:secret@192.0.2.10:1080 -ai
+ipcheck -proxy 192.0.2.10:1080:alice:secret -ai-services all -format json
+```
+
+Supported AI/developer services: `openai`, `chatgpt`, `claude`, `claude-web`, `gemini`, `grok`, `perplexity`, `copilot`, `cursor`, `openrouter`, `groq`, `github`.
+
+### 3. Scan local desktop proxy ports for direct-IP leaks
+
+```bash
+ipcheck -scan
+```
+
+### 4. Offline RFC / Bogon classification (zero network requests)
+
+```bash
+ipcheck -bogon 203.0.113.42
+```
+
+### 5. CI quality gate (exits `3` when policy fails)
+
+```bash
+ipcheck -proxy socks5://alice:secret@192.0.2.10:1080 -require-residential -min-purity 85 -max-risk 15
+```
+
+---
 
 ## Go SDK Usage
 
@@ -90,22 +123,25 @@ func main() {
 
 	client := ipcheck.NewClient()
 
-	// Look up a specific IP address
-	report, err := client.CheckIP(ctx, "203.0.113.42")
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("%s | %s %s | residential=%v | purity=%d%%\n",
-		report.IP, report.ASN, report.ISP, report.IsResidential(), report.Purity.PurityPercent)
-
-	// Probe a SOCKS5 proxy (credentials are redacted in ProxyResult.Proxy)
+	// Single proxy check with phase timings & redacted credentials
 	res, err := client.CheckProxy(ctx, "socks5://alice:secret@192.0.2.10:1080")
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%s -> %s (%d ms)\n", res.Proxy, res.Report.IP, res.LatencyMs)
+	fmt.Printf("%s -> %s %s (%dms, tcp=%dms, tls=%dms)\n",
+		res.Proxy, res.Report.IP, res.Report.Grade, res.Timings.TotalMs, res.Timings.TCPConnectMs, res.Timings.TLSHandshakeMs)
+
+	// Concurrent batch screening
+	items, summary := client.CheckBatch(ctx, []string{"203.0.113.42", "198.51.100.18"}, ipcheck.BatchOptions{
+		Concurrency:   10,
+		OnlyAlive:     true,
+		SortByLatency: true,
+	})
+	fmt.Printf("Alive: %d/%d | P50: %dms | Items: %d\n", summary.Alive, summary.Total, summary.P50LatencyMs, len(items))
 }
 ```
+
+---
 
 ## Related Tools & Resources
 

@@ -3,7 +3,8 @@ package ipcheck
 import "strings"
 
 // Report describes the IP intelligence metadata returned by the endpoint
-// (schema revision 3).
+// (schema revision 3), enriched with offline address scope, optional rDNS
+// hostnames, and an S-D purity grade.
 type Report struct {
 	IP          string       `json:"ip"`
 	IPVersion   int          `json:"ipVersion,omitempty"`
@@ -29,6 +30,10 @@ type Report struct {
 	Purity      PurityInfo   `json:"purity,omitempty"`
 	Sources     []string     `json:"sources,omitempty"`
 	SchemaRev   int          `json:"schemaRev,omitempty"`
+	Grade       string       `json:"grade,omitempty"`
+	AddrScope   string       `json:"addrScope,omitempty"`
+	RDNS        []string     `json:"rdns,omitempty"`
+	RDNSHosting bool         `json:"rdnsHosting,omitempty"`
 }
 
 // TimezoneInfo contains the IANA timezone name and UTC offset for an IP.
@@ -64,13 +69,25 @@ type PurityDeduction struct {
 	Delta int    `json:"delta"`
 }
 
+// Timings breaks down request latency into network phases in milliseconds.
+type Timings struct {
+	DNSLookupMs      int64 `json:"dnsLookupMs,omitempty"`
+	TCPConnectMs     int64 `json:"tcpConnectMs"`
+	ProxyHandshakeMs int64 `json:"proxyHandshakeMs,omitempty"`
+	TLSHandshakeMs   int64 `json:"tlsHandshakeMs,omitempty"`
+	TTFBMs           int64 `json:"ttfbMs"`
+	TotalMs          int64 `json:"totalMs"`
+}
+
 // ProxyResult holds the outcome of probing a proxy endpoint, including the
-// redacted proxy URL, handshake/request latency, and observed exit IP report.
+// redacted proxy URL, phase timings, exit IP report, and optional AI checks.
 type ProxyResult struct {
-	Proxy     string  `json:"proxy"`
-	Protocol  string  `json:"protocol"`
-	LatencyMs int64   `json:"latencyMs"`
-	Report    *Report `json:"report"`
+	Proxy     string     `json:"proxy"`
+	Protocol  string     `json:"protocol"`
+	LatencyMs int64      `json:"latencyMs"`
+	Timings   Timings    `json:"timings"`
+	Report    *Report    `json:"report"`
+	AI        []AIResult `json:"ai,omitempty"`
 }
 
 // IsResidential reports whether the IP is classified as residential broadband.
@@ -109,4 +126,25 @@ func (r *Report) HasRiskFlags() bool {
 		return false
 	}
 	return r.IsAbuser || r.Security.IsTor || r.Security.IsVPN || r.Security.IsProxy || r.Security.IsResidentialProxy
+}
+
+// ComputeGrade calculates an overall S-D purity grade combining category,
+// native status, risk flags, rDNS hosting signals, and purity percentage.
+func (r *Report) ComputeGrade() string {
+	if r == nil {
+		return ""
+	}
+	if r.IsAbuser || r.Security.IsTor || r.Purity.PurityPercent < 50 {
+		return "D"
+	}
+	if r.IsResidential() && r.IsNative() && !r.HasRiskFlags() && !r.RDNSHosting && r.Purity.PurityPercent >= 90 {
+		return "S"
+	}
+	if r.Purity.PurityPercent >= 80 && !r.IsAbuser {
+		return "A"
+	}
+	if r.Purity.PurityPercent >= 65 {
+		return "B"
+	}
+	return "C"
 }
