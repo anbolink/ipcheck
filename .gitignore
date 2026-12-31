@@ -1,4 +1,4 @@
-ipcheck
-ipcheck.exe
+/ipcheck
+/ipcheck.exe
 coverage.out
 dist/

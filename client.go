@@ -21,7 +21,7 @@ const (
 	DefaultTimeout = 10 * time.Second
 
 	// Version is the current package and CLI semantic version.
-	Version = "0.1.0"
+	Version = "0.1.1"
 
 	defaultUserAgent = "anbolink-ipcheck/" + Version
 	maxResponseBytes = 1 << 20 // 1 MiB safety limit
